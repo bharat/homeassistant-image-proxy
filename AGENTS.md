@@ -22,6 +22,7 @@ A Home Assistant custom integration that provides a server-side image cache and 
 │   ├── options.py              # Option parsing/validation shared by flow + setup
 │   ├── store.py                # Blob store + Store-backed index, LRU eviction
 │   ├── fetch.py                # SSRF-guarded fetch-through (security-critical part)
+│   ├── selfhost.py             # Routes HA's own image endpoints to the internal URL
 │   ├── resolve.py              # Indirect-source resolution (oEmbed artwork lookup)
 │   ├── view.py                 # img HTTP view + client_ip_allowed() pure function
 │   ├── websocket.py            # image_proxy/register + image_proxy/stats commands
@@ -81,6 +82,7 @@ Phase 1 implemented (art cache). The integration serves cached blobs over `GET /
 - **Blob store** (`store.py`): bytes under `config/.storage/image_proxy/blobs/<sha256(key)>`, plus a `Store`-backed in-memory index (`{blob, content_type, src, size, etag, ts, last_access}`) under an `asyncio.Lock`, with LRU eviction past the size cap.
 - **Source resolution** (`resolve.py`): rewrites media-browser thumbnail URLs that point back at Home Assistant into direct artwork URLs via the services' public oEmbed endpoints. Best-effort, with pass-through on anything unrecognised. See `ARCHITECTURE.md`.
 - **SSRF guard** (`fetch.py`): scheme + host-allowlist + resolved-IP checks, per-hop revalidation on redirects, `image/` content-type enforcement, and a body-size cap. Residual DNS-rebinding TOCTOU window is documented there as a LAN-only limitation.
+- **Self-hosted sources** (`selfhost.py`): a source whose path is one of Home Assistant's own image endpoints (`/api/media_player_proxy/`, `/api/media_source_proxy/`, `/api/camera_proxy/`, `/api/image_proxy/` except this integration's `img/`) is fetched from HA's internal base URL, whatever host it was registered with. Only path and query are reused. With no internal URL available it is fetched as registered.
 - **Config-flow options** (`config_flow.py`, `options.py`): client CIDRs, Sonos coordinator IPs, upstream host allowlist, trusted proxies, and the cache cap (MB). List fields accept comma-separated text and are validated with `ipaddress`.
 
 See `ARCHITECTURE.md` for the data-flow diagrams.

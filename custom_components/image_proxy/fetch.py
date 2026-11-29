@@ -13,11 +13,20 @@ resolver could in principle return a public IP for validation and a private IP
 for the actual connection. Closing that window means pinning the connection to
 the validated IP, which aiohttp does not make easy. For a LAN/tailnet-only MVP
 this residual risk is accepted rather than solved here.
+
+Self-hosted sources: a source that is one of Home Assistant's own image
+endpoints is fetched from Home Assistant's internal base URL (see
+``selfhost.py``). That one target is exempt from the host allowlist and the
+private-address check, because it is necessarily a LAN address and its origin
+comes from Home Assistant's configuration, not from the source. The exemption is
+re-evaluated on every hop and covers only that exact scheme, host and port on
+the self-hosted image paths, so a redirect anywhere else gets the full guard.
 """
 
 from __future__ import annotations
 
 import ipaddress
+import logging
 from fnmatch import fnmatch
 from typing import TYPE_CHECKING
 from urllib.parse import urljoin, urlsplit
@@ -26,11 +35,16 @@ import aiohttp
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import FETCH_MAX_BYTES, FETCH_MAX_REDIRECTS, FETCH_TIMEOUT_S
+from .selfhost import internal_fetch_url, is_trusted_internal_url
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from homeassistant.core import HomeAssistant
+
+    from .selfhost import Origin
+
+_LOGGER = logging.getLogger(__name__)
 
 _ALLOWED_SCHEMES = ("http", "https")
 _CHUNK = 64 * 1024
@@ -93,9 +107,14 @@ async def _validate_target(
     *,
     allow_private_hosts: set[str],
     host_allowlist: list[str],
+    internal_origin: Origin | None = None,
 ) -> None:
     """
     Validate a single URL's scheme, host allowlist, and resolved IPs.
+
+    ``internal_origin`` is set only when the fetch was routed to Home
+    Assistant's internal base URL. A hop on that exact origin and on a
+    self-hosted image path skips the host allowlist and the IP checks.
 
     Raises ``FetchRejectedError`` if the target is not permitted.
     """
@@ -107,6 +126,9 @@ async def _validate_target(
     if not host:
         msg = "missing host in URL"
         raise FetchRejectedError(msg)
+
+    if internal_origin is not None and is_trusted_internal_url(url, internal_origin):
+        return
 
     host_allowed = host in allow_private_hosts
     if (
@@ -143,6 +165,9 @@ async def fetch_image(  # noqa: PLR0913
     """
     Fetch an image through the SSRF guard.
 
+    A source that is one of Home Assistant's own image endpoints is fetched from
+    Home Assistant's internal base URL, keeping only its path and query.
+
     Returns ``(content_type, data)`` on success. Raises ``FetchRejectedError`` if the
     SSRF guard refuses the target, or ``FetchFailedError`` on any upstream failure.
     """
@@ -152,6 +177,12 @@ async def fetch_image(  # noqa: PLR0913
     timeout = aiohttp.ClientTimeout(total=timeout_s)
 
     url = src
+    internal_origin: Origin | None = None
+    internal = internal_fetch_url(hass, src)
+    if internal is not None:
+        url, internal_origin = internal
+        _LOGGER.debug("Fetching self-hosted source %s via %s", src, url)
+
     try:
         for _ in range(max_redirects + 1):
             await _validate_target(
@@ -159,6 +190,7 @@ async def fetch_image(  # noqa: PLR0913
                 url,
                 allow_private_hosts=allow_private,
                 host_allowlist=allowlist,
+                internal_origin=internal_origin,
             )
             async with session.get(url, allow_redirects=False, timeout=timeout) as resp:
                 if resp.status in (301, 302, 303, 307, 308):
