@@ -11,6 +11,7 @@ Media cards (album art for now-playing tiles) often reference image URLs that ar
 - **HTTP view** (`view.py`): `GET /api/image_proxy/img/{key}`, token-less but gated by a client-IP allowlist. Serves cached blobs, or fetches through on a miss for a known key.
 - **WebSocket commands** (`websocket.py`): `image_proxy/register` (map keys to sources and warm the cache) and `image_proxy/stats` (entry count and total bytes).
 - **Source resolution** (`resolve.py`): turns an indirect source (a media-browser thumbnail that points back at Home Assistant rather than at the artwork) into a directly fetchable URL. Best-effort; unrecognised sources pass through unchanged.
+- **Self-hosted sources** (`selfhost.py`): fetches Home Assistant's own image endpoints from its internal base URL instead of the browser-facing origin the card registered.
 - **Fetch-through with SSRF guard** (`fetch.py`): resolves and validates the source host before fetching, follows redirects with per-hop revalidation, and caps the body size.
 - **Blob store + index** (`store.py`): bytes on disk plus a `Store`-backed in-memory index, with LRU eviction.
 - **Options** (`config_flow.py`, `options.py`): allowlists, trusted proxies, and the cache cap.
@@ -62,6 +63,20 @@ The content id is percent-encoded twice and wrapped in one of several `x-sonos*`
 Resolution is best-effort in both directions: an unrecognised source, an unreachable provider, or a malformed response all fall back to the original source, so behaviour is never worse than not resolving. A resolved URL comes from a third party and still goes through the full SSRF guard.
 
 The index keeps the *original* source, not the resolved one. The original is the stable identity of the artwork and stays re-resolvable if the blob is later evicted.
+
+### Self-hosted sources
+
+A card registers sources as the browser sees them, so art served by Home Assistant itself (a browse thumbnail, a camera or image entity) carries the browser's origin. When the frontend is opened through an external hostname behind an authenticating reverse proxy (Cloudflare Access, Authelia, oauth2-proxy and so on), fetching that URL from the server has no proxy session and returns the proxy's login page.
+
+`selfhost.py` handles this at fetch time. A source whose path starts with `/api/media_player_proxy/`, `/api/media_source_proxy/`, `/api/camera_proxy/` or `/api/image_proxy/` (core image entities; this integration's own `/api/image_proxy/img/` is excluded so a key can never fetch itself) is fetched from Home Assistant's internal base URL, `get_url(hass, allow_external=False, allow_cloud=False)`, with the path and query kept exactly. A path-only source is accepted too.
+
+The match is on the path alone, whatever the host. The server cannot enumerate the hostnames a frontend may be reached through (the configuration holds one internal and one external URL, and the failing case is usually a second external hostname), so matching only known hosts would miss the case this exists for. It is safe because the registered scheme, host, port and userinfo are thrown away: the base always comes from Home Assistant's configuration, so a source cannot point the fetch at another host or port. Paths containing dot segments (literal or percent-encoded) or backslashes are not treated as self-hosted, since the HTTP client would collapse them out of the matched prefix. The endpoints reached are token-protected ones the registering client could already read, and the server adds no credentials.
+
+The internal base is normally a private address, so that one target skips the host allowlist and the private-address check. The exemption is evaluated per hop and covers only the internal origin (exact scheme, host and port) on the self-hosted paths; a redirect anywhere else gets the full SSRF guard, and a third-party source that redirects to the internal address gets no exemption at all.
+
+If no internal URL can be determined (none configured, and no plain-HTTP local address to detect), the source is fetched as registered under the full SSRF guard, which is the previous behaviour. Set an internal URL under **Settings, System, Network** to fix art for that setup.
+
+The index keeps the source as registered, and the cache key is unaffected.
 
 ### Client-IP gate
 
